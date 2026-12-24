@@ -1,1 +1,9 @@
-/latency/minhook
+# Third-party dependency fetched separately
+/latency/minhook/
+
+# Generated build outputs
+/latency/build*/
+/build*/
+/.vs/
+*.user
+*.suo

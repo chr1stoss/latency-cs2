@@ -1,222 +1,136 @@
-# LuaJIT API and usage
+# LuaJIT API and lifecycle
 
-This document describes how a Lua script can call the native exports from `latency.dll`.
+This document describes the exports in the current `latency/src/latency.cpp` source. The DLL must be loaded in the same Windows x64 process as the Lua script.
 
-## 1. Supported LuaJIT environment
-
-The intended host is a cheat Lua runtime with FFI enabled. The required runtime description is:
-
-```text
-The environment uses LuaJIT 2.1.1795687819 with the LUAJIT_ENABLE_LUA52COMPAT flag. LuaJIT is based on Lua 5.1 and includes some Lua 5.2 features, including rawlen and the __len metamethod for tables.
-```
-
-The Lua script must execute in the same process where the DLL is loaded. The host must allow loading a native Windows x64 DLL and calling exported functions through FFI. The exact loader/path mechanism can differ between cheats.
-
-## 2. Declare the native functions
+## FFI declarations
 
 ```lua
 local ffi = require("ffi")
 
 ffi.cdef[[
+    int  __cdecl fp_latency_heartbeat(void);
+    int  __cdecl fp_latency_request(int mode, int value);
+    int  __cdecl fp_latency_status(void);
     int  __cdecl fp_latency_set(int enabled, int added_rtt_ms);
     int  __cdecl fp_visual_ping_set(int enabled, int value);
     void __cdecl fp_visual_set_offsets(int ping_off, int smoothed_off);
     int  __cdecl fp_latency_set_syscall_hook(int enabled);
+    int  __cdecl fp_latency_diag_mark(int stage);
+    int  __cdecl fp_latency_diag_mode(int mode);
     int  __cdecl fp_shutdown(void);
 ]]
 
 local native = ffi.load("latency.dll")
 ```
 
-If the cheat's Lua environment does not support `require("ffi")` or `ffi.load`, use the cheat's documented FFI/DLL-loading mechanism instead. Do not assume that every cheat exposes the same loader API.
+Use the full path if `latency.dll` is not available through the host's DLL search path.
 
-## 3. Network delay
+## Modes
 
-### Start
+`fp_latency_request(mode, value)` is the primary mode API:
+
+| `mode` | Meaning | `value` |
+|---:|---|---|
+| `0` | Off | Ignored |
+| `1` | Ping Spike | Outgoing UDP delay in milliseconds |
+| `2` | Local | Client-side `m_iPing` value |
+
+The value is clamped to `0..5000`. A positive Ping Spike value is a delay before a supported outgoing UDP packet is forwarded. It is not a promise of an equal increase in measured RTT.
+
+The compatibility wrappers map as follows:
 
 ```lua
-local success = native.fp_latency_set(1, 100)
-if success == 0 then
-    -- Hook initialization failed.
-    -- Handle this in the host cheat's logging/UI system.
+native.fp_latency_set(1, 120)       -- Ping Spike, 120 ms
+native.fp_latency_set(0, 0)         -- Off
+native.fp_visual_ping_set(1, 75)    -- Local, visual value 75
+native.fp_visual_ping_set(0, 0)     -- Off
+```
+
+Only one mode is active at a time. Switching Ping Spike to Local first disables the network delay, flushes queued packets, joins the scheduler and removes the network hooks before starting the Local writer.
+
+## Asynchronous request and status
+
+Mode changes are serialized by a dedicated native control thread so Lua/UI callbacks do not perform hook installation or worker joins synchronously. A return value of `1` from a request means it was accepted for processing; it does not mean the transition has already completed.
+
+`fp_latency_status()` returns:
+
+| Value | Meaning |
+|---:|---|
+| `0` | Off / cleanup completed |
+| `1` | Ping Spike active |
+| `2` | Local active |
+| `3` | A transition is pending (the function may report the still-active previous mode while that mode remains operational) |
+| `-1` | Failure or watchdog expiration |
+
+Example:
+
+```lua
+local accepted = native.fp_latency_request(1, 120) ~= 0
+if accepted then
+    local status = tonumber(native.fp_latency_status())
+    -- The host should poll status from its normal update callback.
 end
 ```
 
-`enabled` is an integer boolean (`1` = enable, `0` = disable). `added_rtt_ms` is clamped by the native code to the range `0..5000`:
+Do not busy-wait in a paint/UI callback. Poll from the host's ordinary update mechanism.
 
-- A negative value becomes `0`.
-- A value above `5000` becomes `5000`.
-- `0` produces no queued delay even while the feature is enabled.
+## Heartbeat and watchdog
 
-The native code delays supported **outgoing UDP sends** before forwarding them to Winsock. It does not delay incoming traffic and does not affect TCP sends. As a result, the resulting in-game or measured ping is not guaranteed to change by exactly the supplied number.
-
-### Stop
+Call the heartbeat regularly while a mode is active:
 
 ```lua
-native.fp_latency_set(0, 0)
+native.fp_latency_heartbeat()
 ```
 
-The scheduler is stopped and any packets still in its queue are sent immediately during shutdown of the scheduler. The MinHook hooks remain installed until `fp_shutdown()` is called or the DLL is detached.
+The watchdog timeout is 3000 ms. If no heartbeat arrives before the timeout, Ping Spike switches to pass-through and queued sends are flushed; Local stops writing and attempts to restore its captured value. Call the heartbeat more frequently than the timeout (for example, once per second or from a regular script tick).
 
-### Updating the delay from a Lua menu
+The watchdog stops active effects; it is not a replacement for an explicit Off/shutdown request.
 
-A menu callback can pass a new integer value whenever the user changes a slider or setting:
+## Ping Spike details
+
+The default path hooks `send`, `sendto`, `WSASend`, `WSASendTo` and `WSASendMsg`. Only supported outgoing UDP calls are queued. TCP, overlapped sends, unsupported/invalid arguments, buffer counts above 16 and queue-overflow cases pass through to the original API.
+
+The queue is bounded to 4096 pending sends and 8 MiB of payload/control data. When Off or a mode switch is accepted, the native kill switch is activated immediately. The scheduler then flushes queued packets without waiting for their former artificial-delay deadlines. The control thread waits for the queue and in-flight send to drain before tearing down the hooks.
+
+### AFD syscall hook — not supported in this revision
+
+`fp_latency_set_syscall_hook(0)` immediately closes the AFD behavior gate and returns `1`.
+
+Do **not** call `fp_latency_set_syscall_hook(1)` with this source revision. Although the function can accept and queue that request while Ping Spike is active, it submits an internal mode `-1` request that the current control dispatcher does not handle as an AFD-install operation. The request can therefore leave the reported status at `-1` without activating the AFD hook. The AFD detour implementation remains in the source, but its enable path must be fixed and separately tested before use.
+
+## Local details
+
+Local writes the client-side `CCSPlayerController::m_iPing` field. The current source uses:
+
+- `dwLocalPlayerController = 0x2536300` relative to `client.dll`;
+- `m_iPing = 0x838` relative to the controller.
+
+These are build-specific source values and are not represented as a stable game API. The source comments state that they have not been runtime-validated here. Do not assume they remain valid after a CS2 update.
+
+The implementation captures the original value before its first write and restores it when the Local worker exits only if the current controller pointer still matches the captured pointer. It deliberately avoids writing through an old pointer after a death/map transition. If the controller changes, the old snapshot is discarded rather than writing to an unverified object.
+
+`fp_visual_set_offsets(ping_off, smoothed_off)` is kept for compatibility with existing Lua declarations. A non-negative `ping_off` changes the field offset; `smoothed_off` is ignored. The client-side controller object used here is not written at a server-side `m_flSmoothedPing` offset.
+
+## Shutdown
+
+Use `fp_shutdown()` when the script is permanently stopping or being reloaded:
 
 ```lua
-local function on_delay_changed(value)
-    value = math.floor(tonumber(value) or 0)
-    if value < 0 then value = 0 end
-    if value > 5000 then value = 5000 end
-
-    return native.fp_latency_set(1, value) ~= 0
-end
+local accepted = native.fp_shutdown() ~= 0
+-- The shutdown request is asynchronous. Poll until:
+local complete = tonumber(native.fp_latency_status()) == 0
 ```
 
-Use the callback/event API provided by the cheat. This project does not define a universal menu API because each cheat exposes its own Lua controls and callbacks.
+The host should poll from its normal update/shutdown mechanism rather than blocking a UI callback. Release Lua references to the FFI namespace only after native cleanup has completed. The DLL is pinned in the process on its first export call; `fp_shutdown()` removes active hooks and stops workers but does not physically unmap the module. Process exit releases the pinned module.
 
-## 4. Fixed, random and gradually changing values
+`fp_latency_diag_mark()` and `fp_latency_diag_mode()` are retained as no-op exports for compatibility with older Lua declarations/call sites. They do not create logs.
 
-The DLL accepts one current integer delay; it does not contain a mode selector. Implement the mode in Lua and call `fp_latency_set(1, current_value)` with the value selected by the script.
+`fp_latency_set_syscall_hook(1)` is not a supported operation in this revision; see the AFD note above. Passing `0` only disables the AFD behavior gate.
 
-A typical script-side design can provide these modes:
+## Return values
 
-- **Fixed:** always send the configured integer value.
-- **Random:** choose an integer between the configured minimum and maximum at the selected update interval.
-- **Increasing:** increase the current integer value gradually, wrapping back to the minimum after reaching the maximum.
-- **Decreasing:** decrease the current integer value gradually, wrapping back to the maximum after reaching the minimum.
+- `fp_latency_request`, `fp_latency_set`, `fp_visual_ping_set`, `fp_latency_set_syscall_hook` and `fp_shutdown` return `1` when the request is accepted and `0` when it is rejected/invalid or cannot be queued.
+- `fp_latency_heartbeat` returns `1` while the watchdog has not expired and `0` after expiration.
+- `fp_latency_status` uses the status table above.
+- `fp_visual_set_offsets` returns no value.
 
-The update interval, step size and time source are script/UI decisions. The example below is deliberately host-agnostic: call `controller:tick(now_ms)` from a periodic callback supplied by the cheat, passing a monotonic time value in milliseconds.
-
-```lua
-local controller = {
-    mode = "fixed",       -- "fixed", "random", "increasing", "decreasing"
-    fixed = 80,
-    min = 20,
-    max = 180,
-    step = 1,
-    interval_ms = 100,
-    current = nil,
-    next_update = nil
-}
-
-local function clamp_int(value, min_value, max_value)
-    value = math.floor(tonumber(value) or 0)
-    if value < min_value then return min_value end
-    if value > max_value then return max_value end
-    return value
-end
-
-function controller:tick(now_ms)
-    local min_value = clamp_int(self.min, 0, 5000)
-    local max_value = clamp_int(self.max, min_value, 5000)
-    local step = math.max(1, math.floor(tonumber(self.step) or 1))
-    local interval = math.max(1, math.floor(tonumber(self.interval_ms) or 100))
-
-    if self.next_update == nil or now_ms >= self.next_update then
-        if self.mode == "fixed" then
-            self.current = clamp_int(self.fixed, 0, 5000)
-        elseif self.mode == "random" then
-            self.current = math.random(min_value, max_value)
-        elseif self.mode == "increasing" then
-            self.current = self.current or min_value
-            self.current = self.current + step
-            if self.current > max_value then self.current = min_value end
-        elseif self.mode == "decreasing" then
-            self.current = self.current or max_value
-            self.current = self.current - step
-            if self.current < min_value then self.current = max_value end
-        else
-            return false, "unknown mode"
-        end
-
-        self.next_update = now_ms + interval
-        return native.fp_latency_set(1, clamp_int(self.current, 0, 5000)) ~= 0
-    end
-
-    return true
-end
-```
-
-This is an integration example, not a built-in DLL feature. Connect the controller fields to the controls exposed by the target cheat. Seed Lua's random generator once if the host runtime does not seed it automatically.
-
-## 5. Visual ping override
-
-```lua
--- Enable the visual override and write 75 into the configured local fields.
-local success = native.fp_visual_ping_set(1, 75)
-
--- Disable it.
-native.fp_visual_ping_set(0, 0)
-```
-
-The native implementation:
-
-- Looks up `client.dll` in the current process.
-- Reads the local player controller pointer using a hardcoded module offset.
-- Repeatedly writes the integer ping field and the smoothed ping field.
-- Runs the writer on a separate thread with a short sleep between updates.
-
-This is **visual-only**. It does not delay packets or change server-side latency. The current source contains hardcoded offsets and a comment that they must be updated after a CS2 patch. Verify the offsets for the exact game version before using this feature.
-
-### Custom field offsets
-
-```lua
--- Offsets are relative to the local player controller pointer.
-native.fp_visual_set_offsets(0x838, 0x938)
-```
-
-The current defaults are `0x838` for the integer ping field and `0x938` for the smoothed float field. These are version-dependent implementation details, not stable CS2 interfaces. The base offset used to find the local player controller is hardcoded in the C++ source and is not changed by this export.
-
-Enabling the visual override stops the queued network-delay feature if it is currently active. Enabling network delay also stops the visual override. Treat them as mutually exclusive modes.
-
-## 6. Optional low-level syscall hook
-
-```lua
--- Enable the additional AFD datagram path.
-native.fp_latency_set_syscall_hook(1)
-
--- Disable it again.
-native.fp_latency_set_syscall_hook(0)
-```
-
-This switch only enables the gate for the `NtDeviceIoControlFile` detour. The main network-delay feature must also be enabled with a positive delay. The syscall path is off by default. It waits inside the intercepted call path, unlike the queued Winsock path; test it separately and do not assume the two mechanisms produce identical timing.
-
-## 7. Exports and return values
-
-| Function | Signature | Meaning |
-|---|---|---|
-| `fp_latency_set` | `int (int enabled, int added_rtt_ms)` | Returns `0` if starting the network hooks fails; otherwise returns `1`. Disabling returns `1`. |
-| `fp_visual_ping_set` | `int (int enabled, int value)` | Starts/stops the visual writer. Current implementation returns `1`; it does not report thread-creation failure. |
-| `fp_visual_set_offsets` | `void (int ping_off, int smoothed_off)` | Updates each offset when its argument is non-negative. |
-| `fp_latency_set_syscall_hook` | `int (int enabled)` | Sets the optional syscall-hook flag and returns `1`. |
-| `fp_shutdown` | `int (void)` | Stops threads, disables MinHook hooks and uninitializes MinHook; current implementation returns `1`. |
-
-## 8. Unload and cleanup
-
-When the script is being unloaded permanently:
-
-```lua
-native.fp_latency_set(0, 0)
-native.fp_visual_ping_set(0, 0)
-native.fp_shutdown()
-```
-
-Treat `fp_shutdown()` as the final call for this DLL instance. In the current implementation, MinHook is uninitialized but the hook mask is not reset, so do not expect to restart the same DLL instance after calling it. If the cheat supports script reloads without unloading the DLL, keep the library initialized and only toggle the feature functions as needed.
-
-## 9. Troubleshooting
-
-**`ffi.load` cannot find the DLL**
-
-Use the full path to `latency.dll`, confirm that the file is x64, and make sure the cheat allows loading native libraries from that location.
-
-**`fp_latency_set(1, value)` returns `0`**
-
-Check that the DLL is running inside a Windows x64 process and that MinHook initialized successfully. Confirm that the DLL was built with the expected MinHook 1.3.3 source tree.
-
-**The visual number does not change or the game crashes**
-
-The visual feature depends on hardcoded CS2 offsets. Re-check the controller and field offsets for the current game build. Disable the visual override until the offsets are verified.
-
-**The displayed ping does not increase by the configured delay**
-
-The network feature delays outgoing UDP packets only. It does not directly set the game's displayed ping, add delay to incoming traffic, or guarantee an exact round-trip-time increase.

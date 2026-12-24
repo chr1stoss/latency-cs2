@@ -1,160 +1,131 @@
-# latency
+# Latency for CS2
 
-Windows x64 DLL for adding a configurable delay to outgoing UDP traffic, with an optional **visual-only ping override** for CS2. The library is intended to be called from LuaJIT-based cheat scripts through FFI.
+Windows x64 native DLL with two independent modes for a LuaJIT host:
 
-> **Important:** network delay and visual ping are two different features. `fp_latency_set` delays outgoing UDP packets. `fp_visual_ping_set` only writes values into client-side game fields and does not delay network traffic.
+- **Ping Spike** — queues supported outgoing UDP sends and forwards them after a configurable delay.
+- **Local** — writes a client-side `m_iPing` value for the local player. This is visual-only and does not change network RTT.
+
+The DLL is designed for an in-process LuaJIT FFI integration. It is not a general-purpose network shaper and does not guarantee that the value supplied in milliseconds will appear as the same increase in the game's measured RTT.
 
 ## Features
 
-- Adds a delay to supported outgoing UDP send calls: `send`, `sendto`, `WSASend`, `WSASendTo` and `WSASendMsg`.
-- Handles IPv4 and IPv6 destinations in the Winsock send paths.
-- Uses a scheduler thread and a queue for delayed packets.
-- Provides an optional low-level AFD datagram path through `NtDeviceIoControlFile`; it is disabled by default.
-- Provides a separate visual ping override for the local player.
-- Exposes a small C API that can be called from LuaJIT FFI.
+### Ping Spike
 
-TCP traffic is passed through without the queued delay. Overlapped (`WSAOVERLAPPED`) Winsock sends are also passed through by the current implementation.
+- Hooks `send`, `sendto`, `WSASend`, `WSASendTo` and `WSASendMsg` through MinHook.
+- Queues supported, non-overlapped UDP sends and releases them from a scheduler thread.
+- Accepts IPv4 and IPv6 destinations.
+- Bounds the queue to 4096 pending sends and 8 MiB of payload/control data. Unsupported calls and queue-overflow cases fall back to the original Winsock function without the artificial delay.
+The source also contains an experimental AFD detour implementation, but the current exported enable request is not wired through the control dispatcher. Keep the AFD option disabled; it is not part of the supported Ping Spike path in this revision.
+
+TCP traffic, overlapped Winsock sends, invalid/unsupported addresses, non-UDP sockets and unsupported buffer layouts are passed through to the original API.
+
+### Local visual ping
+
+- Reads the local `CCSPlayerController` through a `client.dll` module-relative pointer.
+- Writes only the client-side `m_iPing` field (default field offset `0x838`).
+- Captures the original value before writing and attempts to restore it when Local stops, provided the current controller pointer still matches the captured controller.
+- Does not write `m_flSmoothedPing`; the second parameter of `fp_visual_set_offsets` is retained only for ABI compatibility and is ignored.
+
+The controller and field offsets are build-dependent source constants. The comments in `latency/src/latency.cpp` identify their source and explicitly note that they have not been runtime-validated here. Verify them against the exact CS2 build before enabling Local.
 
 ## Runtime requirements
 
-- Windows x64.
-- A cheat/runtime that exposes LuaJIT FFI and permits loading a native DLL into the same process.
-- The DLL must be loaded in the game process in which the Lua script runs.
-
-**Lua runtime compatibility:**
-
-```text
-The environment uses LuaJIT 2.1.1795687819 with the LUAJIT_ENABLE_LUA52COMPAT flag. LuaJIT is based on Lua 5.1 and includes some Lua 5.2 features, including rawlen and the __len metamethod for tables.
-```
-
-The native library itself is built as C++17. Lua-side random or gradually changing delay modes are implemented by the script: the DLL receives the current integer delay in milliseconds on each call.
-
-## Build
-
-### Requirements
-
+- Windows x64 and a compatible Windows x64 C++ toolchain.
 - CMake 3.20 or newer.
-- Visual Studio 2022 Build Tools (MSVC) or another compatible Windows x64 C/C++ toolchain.
-- Git.
-- MinHook 1.3.3 sources in the `minhook` directory.
+- MinHook 1.3.3 sources.
+- A same-process LuaJIT FFI host capable of loading the DLL.
 
-From the repository root, fetch the expected MinHook version:
+The native code is C++17. The Lua host must call `fp_latency_heartbeat()` periodically while a mode is active. The native watchdog expires after 3000 ms without a heartbeat and disables the active effects. A watchdog stop does not itself imply that the DLL module has been physically unloaded.
 
-```powershell
-git clone https://github.com/TsudaKageyu/minhook.git minhook
-git -C minhook checkout v1.3.3
-```
-
-Expected project layout:
+## Repository layout
 
 ```text
-latency-cs2/
+latency-cs2-main/
+├── README.md
+├── LICENSE
 ├── docs/
 │   └── LUA_API.md
 ├── examples/
 │   └── latency.lua
-├── latency/
-│   ├── minhook/
-│   │   ├── include/MinHook.h
-│   │   └── src/
-│   │       ├── hook.c
-│   │       ├── trampoline.c
-│   │       ├── buffer.c
-│   │       └── hde/hde64.c
-│   ├── src/
-│   │   └── latency.cpp
-│   ├── CMakeLists.txt
-├── docs/
-│   └── LUA_API.md
-└── examples/
-    └── latency.lua
+└── latency/
+    ├── CMakeLists.txt
+    └── src/
+        └── latency.cpp
 ```
 
-The uploaded `CMakeLists.txt` expects the implementation at `src/latency.cpp`. Put `latency.cpp` there, or change the source path in `CMakeLists.txt` if your repository uses a different layout.
+MinHook is fetched into `latency/minhook/` during setup and is intentionally not vendored in this repository.
 
-### Build with Visual Studio
+## Build
+
+From the repository root, clone the required MinHook version:
 
 ```powershell
-cmake -S . -B build -A x64
-cmake --build build --config Release
+git clone https://github.com/TsudaKageyu/minhook.git latency/minhook
+git -C latency/minhook checkout v1.3.3
 ```
 
-The resulting DLL is normally located at:
+Build with Visual Studio Build Tools 2026 (x64):
+
+```powershell
+cmake -S latency -B latency/build -G "Visual Studio 18 2026" -A x64
+cmake --build latency/build --config Release --target latency --parallel
+```
+
+Or use Ninja:
+
+```powershell
+cmake -S latency -B latency/build-ninja -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build latency/build-ninja --target latency --parallel
+```
+
+Expected output:
 
 ```text
-build/Release/latency.dll
+latency/build/Release/latency.dll
 ```
 
-### Build with Ninja
+The repository does not include a prebuilt DLL. Generated build directories are ignored because a binary built from a different source revision would not be a valid substitute for the current source.
 
-```powershell
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build
+## Installation
+
+Copy the built `latency.dll` to:
+
+```text
+%LOCALAPPDATA%\skeet\native\latency.dll
 ```
 
-The resulting DLL is normally located at `build/latency.dll`.
+Load it from the Lua script using the host's supported FFI mechanism. The example in `examples/latency.lua` is a host-agnostic wrapper; menu callbacks and heartbeat scheduling must be connected to the target cheat's API.
 
-The current CMake target sets `OUTPUT_NAME` to `latency`, so the produced filename is **`latency.dll`**. If you rename the target output (for example, to `fakeping-v1.dll`), update the filename passed to `ffi.load` in your Lua script as well.
-
-## Quick start from LuaJIT
-
-The DLL exports C functions. Declare their signatures with `ffi.cdef`, then load the DLL with `ffi.load`:
-
-```lua
-local ffi = require("ffi")
-
-ffi.cdef[[
-    int  __cdecl fp_latency_set(int enabled, int added_rtt_ms);
-    int  __cdecl fp_visual_ping_set(int enabled, int value);
-    void __cdecl fp_visual_set_offsets(int ping_off, int smoothed_off);
-    int  __cdecl fp_latency_set_syscall_hook(int enabled);
-    int  __cdecl fp_shutdown(void);
-]]
-
--- Use an absolute path if the DLL is not in the process DLL search path.
-local latency = ffi.load("latency.dll")
-
--- Enable outgoing UDP delay. The value is in milliseconds.
-local ok = latency.fp_latency_set(1, 80)
-if ok == 0 then
-    error("Failed to initialize latency hooks")
-end
-
--- Disable outgoing UDP delay.
-latency.fp_latency_set(0, 0)
-
--- Final cleanup before unloading the DLL / ending the script session.
-latency.fp_shutdown()
-```
-
-See [`docs/LUA_API.md`](docs/LUA_API.md) for all exports, lifecycle rules, limitations and Lua-side delay modes. A small FFI wrapper example is available in [`examples/latency.lua`](examples/latency.lua).
-
-## API overview
+## API summary
 
 | Export | Purpose |
 |---|---|
-| `fp_latency_set(enabled, added_rtt_ms)` | Starts or stops queued outgoing UDP delay. |
-| `fp_visual_ping_set(enabled, value)` | Starts or stops the local visual ping override. |
-| `fp_visual_set_offsets(ping_off, smoothed_off)` | Changes the two controller-relative visual field offsets. |
-| `fp_latency_set_syscall_hook(enabled)` | Enables or disables the optional low-level AFD datagram delay path. |
-| `fp_shutdown()` | Disables hooks and stops the worker threads; treat this as final teardown. |
+| `fp_latency_request(mode, value)` | Requests Off (`0`), Ping Spike (`1`) or Local (`2`). |
+| `fp_latency_status()` | Reports Off, active mode, transition-pending or failure/watchdog state. |
+| `fp_latency_heartbeat()` | Renews the Lua heartbeat. |
+| `fp_latency_set(enabled, added_rtt_ms)` | Compatibility wrapper for Ping Spike / Off. |
+| `fp_visual_ping_set(enabled, value)` | Compatibility wrapper for Local / Off. |
+| `fp_visual_set_offsets(ping_off, smoothed_off)` | Sets the `m_iPing` offset when non-negative; second argument is ignored. |
+| `fp_latency_set_syscall_hook(enabled)` | `0` closes the AFD behavior gate; `1` is not supported by the current request dispatcher and must not be used. |
+| `fp_shutdown()` | Requests final Off transition and native cleanup. |
 
-## Important limitations and notes
+`fp_latency_diag_mark` and `fp_latency_diag_mode` remain exported as no-op compatibility stubs. The current source contains no file logger or diagnostic file writes.
 
-- `added_rtt_ms` is used as a **delay before an outgoing UDP packet is sent**. It is not a guarantee that the game's displayed ping or measured round-trip time will increase by exactly that amount.
-- The delay is applied to outgoing UDP traffic only. It does not add delay to incoming packets or TCP traffic.
-- The visual override is local memory modification. It does not affect the actual network connection or server-side ping.
-- The visual override uses hardcoded CS2 offsets in the current source. The source itself marks these offsets as needing an update after a CS2 patch. Incorrect offsets can cause invalid memory access or unstable behavior; verify them for the exact game build before enabling this feature.
-- The syscall hook is optional and disabled by default. Test it separately; it uses a blocking sleep in the intercepted call path and may affect timing differently from the queued Winsock path.
-- Non-overlapped Winsock send paths with up to 16 buffers are handled by the current implementation. Overlapped sends and unsupported cases fall back to the original API.
-- `fp_shutdown()` is intended for final teardown. Do not call it if the script expects to re-enable this same DLL instance afterwards.
+See [`docs/LUA_API.md`](docs/LUA_API.md) for signatures, status values, heartbeat behavior and shutdown semantics.
+
+## Lifecycle notes
+
+A mode transition first activates the native bypass, then drains already-queued UDP sends without waiting for their former due times. The control thread joins the scheduler, stops the Local writer when applicable, and removes MinHook hooks. `fp_shutdown()` submits this cleanup asynchronously; poll `fp_latency_status()` until it returns `0` before discarding the Lua-side API references.
+
+The DLL pins its module on the first exported call with `GET_MODULE_HANDLE_EX_FLAG_PIN`. This prevents LuaJIT/FFI garbage collection from unmapping code while hooks or workers could still refer to it. `fp_shutdown()` stops the feature and removes hooks, but does **not** physically unload the DLL from the CS2 process. The module remains resident until process exit.
+
+## Limitations
+
+- Delaying outgoing UDP sends is not equivalent to adding the same amount to a round-trip measurement. Incoming traffic, TCP and game/server-side timing are outside this DLL's control.
+- Local is a client-memory visual override, not a network modification. Its offsets require revalidation after game updates.
+- An experimental AFD detour remains in source, but its enable request is not connected to the active controller path in this revision. Do not enable it.
+- Compatibility with future CS2, Windows, LuaJIT or MinHook updates is not guaranteed.
 
 ## Disclaimer
 
-Use only in environments and for testing purposes where you are authorized to modify the client process and its network behavior. The project is provided without a guarantee of compatibility with future game or cheat updates.
-
-## Copyright
-
-LICENSE: PolyForm Noncommercial License 1.0.0
-
-Author: chr1stoss
+Use only where you are authorized to modify the client process and its network behavior. The project is supplied without a guarantee of compatibility with future game or runtime updates.
